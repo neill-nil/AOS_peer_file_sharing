@@ -1,213 +1,113 @@
-#include "user.hpp"
-#include "utils.hpp"
+#include "tracker.hpp"
+#include "commands.hpp"
+#include "net.hpp"
+#include "state.hpp"
 #include "sync.hpp"
-#include "file.hpp"
-#include <iostream>
-#include <sstream>
-#include <unistd.h>
+
 #include <arpa/inet.h>
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
 #include <map>
+#include <sstream>
 #include <thread>
-#include <algorithm>
-#include <cctype>
+#include <unistd.h>
 
 using namespace std;
 
-// static string global_current_user;
+using Handler = string (*)(Session &, const Args &);
 
-static string trim(const string &s) {
-    size_t a = 0, b = s.size();
-    while (a < b && isspace((unsigned char)s[a])) ++a;
-    while (b > a && isspace((unsigned char)s[b-1])) --b;
-    return s.substr(a, b-a);
+static const map<string, Handler> HANDLERS = {
+    {"create_user", cmd_create_user},     {"login", cmd_login},
+    {"logout", cmd_logout},               {"create_group", cmd_create_group},
+    {"join_group", cmd_join_group},       {"leave_group", cmd_leave_group},
+    {"list_groups", cmd_list_groups},     {"list_requests", cmd_list_requests},
+    {"accept_request", cmd_accept_request}, {"upload_file", cmd_upload_file},
+    {"list_files", cmd_list_files},       {"get_file_info", cmd_get_file_info},
+    {"announce_seeder", cmd_announce_seeder}, {"stop_share", cmd_stop_share},
+};
+
+string handle_command(Session &s, const string &line) {
+    Args a;
+    istringstream in(line);
+    for (string t; in >> t;) a.push_back(t);
+    if (a.empty()) return "ERROR: Empty command";
+    if (a[0] == "ping") return "PONG";  // client heartbeat, no state touched
+
+    auto h = HANDLERS.find(a[0]);
+    if (h == HANDLERS.end()) return "ERROR: Unknown command '" + a[0] + "'";
+    lock_guard<mutex> lk(state_mtx);
+    return h->second(s, a);
 }
 
-string handle_command(const string& command, string& current_user) {
-    istringstream iss(command);
-    string cmd;
-    iss >> cmd;
+static atomic<uint64_t> next_session{1};
 
-    if (cmd == "create_user") {
-        string username, password;
-        iss >> username >> password;
-        return create_user(username, password);
-    } 
-    else if (cmd == "login") {
-        string username, password, peer_addr;
-        iss >> username >> password >> peer_addr;
-        return login_user(current_user, username, password, peer_addr);
+static void serve_connection(int fd) {
+    string first;
+    if (!recv_msg(fd, first)) {
+        close(fd);
+        return;
     }
-    else if (cmd == "logout") {
-        return logout_user(current_user); 
-    }
-    else if (cmd == "create_group") {
-        string group_id;
-        iss >> group_id;
-        return create_group(group_id, current_user);
-    }
-    else if (cmd == "join_group") {
-        string group_id;
-        iss >> group_id;
-        return join_group(group_id, current_user);
-    }
-    else if (cmd == "leave_group") {
-        string group_id;
-        iss >> group_id;
-        return leave_group(group_id, current_user);
-    }
-    else if (cmd == "list_groups") {
-        return list_groups();
-    }
-    else if (cmd == "get_file_info") {
-        string group_id, file_name;
-        cout<<"---------------------";
-        iss >> group_id >> file_name;
-        return get_file_info(group_id, file_name, current_user);
-    }
-    else if (cmd == "list_requests") {
-        string group_id;
-        iss >> group_id;
-        return list_requests(group_id, current_user);
-    }
-    else if (cmd == "list_files") {
-        string group_id;
-        iss >> group_id;
-        return list_files(group_id, current_user);
-    }
-    else if (cmd == "accept_request") {
-        string group_id, user;
-        iss >> group_id >> user;
-        return accept_request(group_id, user, current_user);
-    }
-    else if (cmd == "upload_file") {
-        string group_id, file_path;
-        long long file_size;
-        iss >> group_id >> file_path >> file_size;
-
-        // strip directory, keep only basename
-        string file_name = file_path;
-        size_t pos = file_path.find_last_of("/\\");
-        if (pos != string::npos) {
-            file_name = file_path.substr(pos + 1);
-        }
-
-        vector<string> piece_hashes;
-        string hash;
-        while (iss >> hash) {
-            piece_hashes.push_back(hash);
-        }
-        string file_hash = piece_hashes.back();
-        piece_hashes.pop_back();
-
-        return upload_file(group_id, current_user, file_name, file_size, piece_hashes, file_hash);
-    }
-    else if (cmd == "announce_seeder") {
-        string group_id, file_name, username;
-        iss >> group_id >> file_name >> username;
-        return announce_seeder(group_id, username, file_name);
-    }
-    else if (cmd == "stop_share") {
-        string group_id, file_name;
-        iss >> group_id >> file_name;
-        return stop_share(group_id, current_user, file_name);
+    if (first.rfind("TRACKER_SYNC", 0) == 0) {
+        set_timeouts(fd, 10);  // peer sends NOP every 2s; silence = dead
+        handle_sync_connection(fd, first);
+        return;
     }
 
-    return "ERROR: Unknown command\n";
+    Session s;
+    s.id = next_session++;
+    string msg = std::move(first);
+    do {
+        string reply = handle_command(s, msg);
+        if (!send_msg(fd, reply)) break;
+    } while (recv_msg(fd, msg));
+
+    if (!s.user.empty()) {
+        cout << "[tracker] client of " << s.user << " disconnected, auto-logout" << endl;
+        lock_guard<mutex> lk(state_mtx);
+        end_session(s);
+    }
+    close(fd);
 }
 
-
-
-void handle_peer_request(int client_socket) {
-    string current_user;
-    char buffer[4096];
+void tracker_loop(int server_fd) {
     while (true) {
-        ssize_t valread = recv(client_socket, buffer, sizeof(buffer) - 1, 0);
-        if (valread <= 0) break;
-
-        buffer[valread] = '\0';
-        string raw(buffer, static_cast<size_t>(valread));
-        string command = trim(raw);
-        if (command.empty()) continue;
-
-        if (command == "quit") {
-            send(client_socket, "Goodbye\n", 8, 0);
-            break;
-        }
-
-        string response = handle_command(command, current_user);
-        if (response.empty()) response = "\n";
-        if (response.back() != '\n') response.push_back('\n');
-        send_all(client_socket, response.c_str(), response.size());
-
-        if (response.find("Logout successful") != string::npos) {
-            current_user.clear();
-        }
-    }
-    if (!current_user.empty()) {
-        if (logged_in.find(current_user) != logged_in.end()) {
-            logged_in[current_user] = false;
-        }
-        sync_write("LOGOUT " + current_user);
-        cout << "⚠️ Auto-logged out user " << current_user << " due to client disconnect\n";
-        current_user.clear();
-    }
-
-    close(client_socket);
-}
-
-
-void tracker_loop(int server_fd, bool &running) {
-    while (running) {
-        struct sockaddr_in address;
-        socklen_t addrlen = sizeof(address);
-
-        int new_socket = accept(server_fd, (struct sockaddr *)&address, &addrlen);
-        if (new_socket < 0) {
-            if (errno == EINTR) break;
-            perror("accept failed");
+        sockaddr_in addr{};
+        socklen_t len = sizeof(addr);
+        int fd = accept(server_fd, (sockaddr *)&addr, &len);
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EBADF || errno == EINVAL) return;  // listener closed (quit)
+            perror("accept");
             continue;
         }
-
-        // handle each client in its own thread (connection persists here)
-        thread t([new_socket]() {
-            handle_peer_request(new_socket);
-        });
-        t.detach();
+        thread(serve_connection, fd).detach();
     }
-
-    close(server_fd);
-    cout << "Tracker stopped.\n";
 }
 
 int setup_tracker(int port) {
-    int server_fd;
-    struct sockaddr_in address;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        perror("socket");
+        exit(1);
+    }
     int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == 0) {
-        handle_error("socket failed", true);
-        exit(EXIT_FAILURE);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(fd, (sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        exit(1);
     }
-
-    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
-        handle_error("setsockopt failed", true);
-        exit(EXIT_FAILURE);
+    if (listen(fd, 64) < 0) {
+        perror("listen");
+        exit(1);
     }
-
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = INADDR_ANY;
-    address.sin_port = htons(port);
-
-    if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
-        handle_error("bind failed", true);
-        exit(EXIT_FAILURE);
-    }
-
-    if (listen(server_fd, 5) < 0) {
-        handle_error("listen failed", true);
-        exit(EXIT_FAILURE);
-    }
-
-    cout << "Tracker running on port " << port << "...\n";
-    return server_fd;
+    return fd;
 }

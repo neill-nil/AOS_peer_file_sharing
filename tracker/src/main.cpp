@@ -1,121 +1,91 @@
-#include "tracker.hpp"
+#include "net.hpp"
 #include "sync.hpp"
-#include <unistd.h>
-#include <fcntl.h>
-#include <iostream>
-#include <thread>
+#include "tracker.hpp"
+
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
+#include <iostream>
+#include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
 
 using namespace std;
 
-bool running = true;
-int tracker_fd_global = -1;
-
-// Shut down on ctrl+C
-void signal_handler(int signum) {
-    static bool already = false;
-    if (!already) {
-        cout << "\nShutting down tracker..." << endl;
-        running = false;
-        if (tracker_fd_global != -1) {
-            close(tracker_fd_global);
-        }
-        already = true;
-    }
-}
-
-string get_tracker_info(const string& filename, int tracker_no) {
-    int fd = open(filename.c_str(), O_RDONLY);
+// Read "ip:port" lines from the tracker info file (blank lines ignored).
+static vector<pair<string, int>> load_trackers(const string &path) {
+    vector<pair<string, int>> out;
+    int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) {
-        throw runtime_error("Failed to open " + filename);
+        perror(("open " + path).c_str());
+        exit(1);
     }
-
-    string line;
-    char c;
-    int current = 1;
-
-    while (read(fd, &c, 1) == 1) {
-        if (c == '\n') {
-            if (current == tracker_no) {
-                close(fd);
-                return line;
-            }
-            line.clear();
-            current++;
-        } else {
-            line.push_back(c);
-        }
-    }
-
+    string data;
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) data.append(buf, (size_t)n);
     close(fd);
 
-    if (current == tracker_no && !line.empty()) {
-        return line;
+    size_t pos = 0;
+    while (pos <= data.size()) {
+        size_t nl = data.find('\n', pos);
+        if (nl == string::npos) nl = data.size();
+        string line = data.substr(pos, nl - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) {
+            string ip;
+            int port;
+            if (!parse_hostport(line, ip, port)) {
+                cerr << "Invalid line in " << path << ": " << line << endl;
+                exit(1);
+            }
+            out.push_back({ip, port});
+        }
+        pos = nl + 1;
     }
-
-    throw runtime_error("Tracker number out of range in " + filename);
+    return out;
 }
 
-int main(int argc, char* argv[]) {
-    signal(SIGINT, signal_handler);
-
+int main(int argc, char *argv[]) {
     if (argc != 3) {
         cerr << "Usage: " << argv[0] << " <tracker_info_file> <tracker_no>\n";
         return 1;
     }
+    signal(SIGPIPE, SIG_IGN);
 
-    string info_file = argv[1];
-    int tracker_no = atoi(argv[2]);
-
-    string tracker_entry = get_tracker_info(info_file, tracker_no);
-    size_t colon = tracker_entry.find(':');
-    if (colon == string::npos) {
-        cerr << "Invalid format in tracker_info_file: " << tracker_entry << "\n";
+    auto trackers = load_trackers(argv[1]);
+    int no = atoi(argv[2]);
+    if (no < 1 || no > (int)trackers.size()) {
+        cerr << "tracker_no must be between 1 and " << trackers.size() << endl;
         return 1;
     }
 
-    int port = stoi(tracker_entry.substr(colon + 1));
+    vector<pair<string, int>> peers;
+    for (int i = 0; i < (int)trackers.size(); ++i)
+        if (i != no - 1) peers.push_back(trackers[i]);
 
-    string sync_file = "sync.log";  // shared file for both trackers
-    init_sync_file(sync_file.c_str());
-    replay_sync_file();
+    int server_fd = setup_tracker(trackers[no - 1].second);
+    cout << "Tracker " << no << " listening on " << trackers[no - 1].first << ":"
+         << trackers[no - 1].second << "  (type 'quit' to stop)" << endl;
 
-    int tracker_fd = setup_tracker(port);
-    tracker_fd_global = tracker_fd;
-    thread tracker_thread(tracker_loop, tracker_fd, ref(running));
+    start_sync(no, peers);
+    thread(tracker_loop, server_fd).detach();
 
-    thread sync_thread([] {
-        while (running) {
-            this_thread::sleep_for(chrono::seconds(2));
-            replay_sync_file();
+    string line;
+    while (getline(cin, line)) {
+        if (line == "quit") {
+            cout << "Shutting down tracker " << no << endl;
+            shutdown(server_fd, SHUT_RDWR);
+            close(server_fd);
+            cout << flush;
+            // _exit: the kernel closes every client/sync socket. Running static
+            // destructors here would race with the detached worker threads.
+            _exit(0);
         }
-    });
-
-    // Console thread to allow "quit"
-    thread console_thread([] {
-        string line;
-        while (running && getline(cin, line)) {
-            if (line == "quit") {
-                cout << "Shutting down tracker (via console)..." << endl;
-                running = false;
-                if (tracker_fd_global != -1) {
-                    close(tracker_fd_global); // unblock accept()
-                }
-                break;
-            }
-        }
-    });
-
-    while (running) {
-        this_thread::sleep_for(chrono::seconds(1));
+        if (!line.empty()) cout << "Unknown console command (only 'quit')" << endl;
     }
-
-    close(tracker_fd);
-    tracker_thread.join();
-    sync_thread.join();
-    console_thread.join();
-
-    cout << "Tracker stopped." << endl;
-    return 0;
+    // stdin closed (e.g. started in background): keep serving until killed
+    while (true) pause();
 }

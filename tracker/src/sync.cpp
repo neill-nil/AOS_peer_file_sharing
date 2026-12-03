@@ -1,145 +1,147 @@
-#include <utils.hpp>
-#include <user.hpp>
-#include <file.hpp>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sstream>
+#include "sync.hpp"
+#include "net.hpp"
+#include "state.hpp"
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <iostream>
+#include <memory>
+#include <sstream>
+#include <thread>
+#include <unistd.h>
 
-int sync_fd = -1;
+using namespace std;
 
-void init_sync_file(const char* filename) {
-    sync_fd = open(filename, O_RDWR | O_CREAT, 0666);
-    if (sync_fd < 0) {
-        handle_error("open sync file");
-        exit(1);
+namespace {
+
+struct PeerLink {
+    int tracker_no = 0;
+    string ip;
+    int port = 0;
+    bool connected = false;   // ops are only queued while connected
+    bool reset = false;       // request: drop and re-establish (resend snapshot)
+    deque<string> queue;
+    string last_instance;     // instance id last seen on an inbound link from this peer
+};
+
+mutex q_mtx;                  // guards every PeerLink field
+condition_variable q_cv;
+vector<unique_ptr<PeerLink>> links;
+int self_no = 0;
+string self_instance;
+
+void sender_loop(PeerLink *link) {
+    while (true) {
+        int fd = connect_to(link->ip, link->port, 1000);
+        if (fd < 0) {
+            this_thread::sleep_for(chrono::seconds(1));
+            continue;
+        }
+        set_timeouts(fd, 5);
+
+        bool ok = send_msg(fd, "TRACKER_SYNC " + to_string(self_no) + " " + self_instance);
+
+        // Take the snapshot and start queueing atomically (lock order:
+        // state_mtx -> q_mtx, same as commit()), so no op is lost or doubled.
+        vector<string> snap;
+        if (ok) {
+            lock_guard<mutex> sl(state_mtx);
+            snap = snapshot_ops();
+            lock_guard<mutex> ql(q_mtx);
+            link->queue.clear();
+            link->connected = true;
+            link->reset = false;
+        }
+        for (size_t i = 0; ok && i < snap.size(); ++i) ok = send_msg(fd, snap[i]);
+        if (ok)
+            cout << "[sync] linked to tracker " << link->tracker_no << " (sent " << snap.size()
+                 << " ops)" << endl;
+
+        while (ok) {
+            string op;
+            {
+                unique_lock<mutex> ql(q_mtx);
+                q_cv.wait_for(ql, chrono::seconds(2),
+                              [&] { return !link->queue.empty() || link->reset; });
+                if (link->reset) break;
+                if (link->queue.empty()) {
+                    op = "NOP";  // heartbeat
+                } else {
+                    op = std::move(link->queue.front());
+                    link->queue.pop_front();
+                }
+            }
+            ok = send_msg(fd, op);
+        }
+
+        {
+            lock_guard<mutex> ql(q_mtx);
+            link->connected = false;
+            link->queue.clear();
+        }
+        close(fd);
+        if (!ok) cout << "[sync] lost link to tracker " << link->tracker_no << endl;
+        this_thread::sleep_for(chrono::milliseconds(500));
     }
 }
 
-void sync_write(const string& entry) {
-    string line = entry + "\n";
-    if (write(sync_fd, line.c_str(), line.size()) < 0) {
-        handle_error("write sync file");
+}  // namespace
+
+void start_sync(int my_no, const vector<pair<string, int>> &peers) {
+    self_no = my_no;
+    self_instance = to_string(getpid()) + "-" +
+                    to_string(chrono::steady_clock::now().time_since_epoch().count());
+    int no = 1;
+    for (auto &p : peers) {
+        if (no == my_no) ++no;  // peers excludes ourselves; keep numbering
+        auto link = make_unique<PeerLink>();
+        link->tracker_no = no++;
+        link->ip = p.first;
+        link->port = p.second;
+        links.push_back(std::move(link));
     }
-    fsync(sync_fd);
+    for (auto &l : links) thread(sender_loop, l.get()).detach();
 }
 
-void replay_sync_file() {
-    static off_t last_offset = 0;
-    if (sync_fd < 0) return;
-    lseek(sync_fd, last_offset, SEEK_SET);
+void sync_broadcast(const string &op) {
+    lock_guard<mutex> ql(q_mtx);
+    for (auto &l : links)
+        if (l->connected) l->queue.push_back(op);
+    q_cv.notify_all();
+}
 
-    char buffer[4096];
-    string content;
-    ssize_t bytes;
-    while ((bytes = read(sync_fd, buffer, sizeof(buffer))) > 0) {
-        content.append(buffer, bytes);
-        last_offset += bytes;
+void handle_sync_connection(int fd, const string &hello) {
+    istringstream in(hello);
+    string tag, instance;
+    int peer_no = 0;
+    in >> tag >> peer_no >> instance;
+
+    {
+        lock_guard<mutex> ql(q_mtx);
+        for (auto &l : links) {
+            if (l->tracker_no != peer_no) continue;
+            // A different instance id means the peer restarted with empty
+            // state: push our snapshot to it right away.
+            if (!l->last_instance.empty() && l->last_instance != instance) l->reset = true;
+            l->last_instance = instance;
+        }
+        q_cv.notify_all();
     }
+    cout << "[sync] receiving updates from tracker " << peer_no << endl;
 
-    if (content.empty()) return;
-
-    istringstream iss(content);
-    string cmd;
-    while (iss >> cmd) {
-        if (cmd == "CREATE_USER") {
-            string username, password;
-            iss >> username >> password;
-            users[username] = password;
-            logged_in[username] = false;
-        } else if (cmd == "CREATE_GROUP") {
-            string group_id, owner;
-            iss >> group_id >> owner;
-            groups[group_id] = owner;
-            group_members[group_id].insert(owner);
-        } else if (cmd == "JOIN_GROUP") {
-            string group_id, user;
-            iss >> group_id >> user;
-            join_requests[group_id].insert(user);
-        } else if (cmd == "ACCEPT_REQUEST") {
-            string group_id, user;
-            iss >> group_id >> user;
-            join_requests[group_id].erase(user);
-            group_members[group_id].insert(user);
-        } else if (cmd == "LEAVE_GROUP") {
-            string group_id, user;
-            iss >> group_id >> user;
-            group_members[group_id].erase(user);
-        } else if (cmd == "LOGIN") {
-            string username;
-            iss >> username;
-            logged_in[username] = true;
-        } else if (cmd == "LOGOUT") {
-            string username;
-            iss >> username;
-            logged_in[username] = false;
-        } else if (cmd == "CHANGE_OWNER") {
-            string group_id, new_owner;
-            iss >> group_id >> new_owner;
-            groups[group_id] = new_owner;
-        } else if (cmd == "DELETE_GROUP") {
-            string group_id;
-            iss >> group_id;
-            groups.erase(group_id);
-            group_members.erase(group_id);
-            join_requests.erase(group_id);
-        } else if (cmd == "UPLOAD_FILE") {
-            // New format:
-            // UPLOAD_FILE <group_id> <file_name> <username> <file_size> <file_hash> <piece_count> <piece_hash1> ...
-            string group_id, file_name, username, file_hash;
-            long long file_size = 0;
-            int piece_count = 0;
-            iss >> group_id >> file_name >> username >> file_size >> file_hash >> piece_count;
-            vector<string> piece_hashes;
-            for (int i = 0; i < piece_count; ++i) {
-                string ph;
-                iss >> ph;
-                piece_hashes.push_back(ph);
-            }
-
-            FileInfo &f = shared_files[group_id][file_name];
-            f.owner = username;
-            f.file_size = file_size;
-            f.file_hash = file_hash;
-            f.piece_hashes = piece_hashes;
-            f.seeders.insert(username);
-        } else if (cmd == "ANNOUNCE_SEEDER") {
-            string group_id, file_name, username;
-            iss >> group_id >> file_name >> username;
-            if (shared_files.count(group_id) && shared_files[group_id].count(file_name)) {
-                shared_files[group_id][file_name].seeders.insert(username);
-            }
-        }
-        else if (cmd == "STOP_SHARE") {
-            // STOP_SHARE <group_id> <file_name> <username>
-            string group_id, file_name, username;
-            iss >> group_id >> file_name >> username;
-            if (shared_files.count(group_id) && shared_files[group_id].count(file_name)) {
-                shared_files[group_id][file_name].seeders.erase(username);
-                if (shared_files[group_id][file_name].seeders.empty()) {
-                    shared_files[group_id].erase(file_name);
-                }
-            }
-        }
-        else if (cmd == "STOP_SHARE_ALL") {
-                string username; iss >> username;
-                for (auto &group_pair : shared_files) {
-                    auto &files = group_pair.second;
-                    vector<string> erase_files;
-                    for (auto &file_pair : files) {
-                        file_pair.second.seeders.erase(username);
-                        if (file_pair.second.seeders.empty()) erase_files.push_back(file_pair.first);
-                    }
-                    for (auto &fn : erase_files) files.erase(fn);
-                }
-            }
-
-        else {
-            // Unrecognized entry — attempt to skip the line safely
-            string rest;
-            getline(iss, rest);
-        }
+    string op;
+    while (recv_msg(fd, op)) {
+        if (op == "NOP") continue;
+        lock_guard<mutex> sl(state_mtx);
+        istringstream oi(op);
+        string cmd, user;
+        oi >> cmd >> user;
+        // The user is connected to US; a logout coming from the other tracker
+        // is stale (e.g. client failed over here) and must not end the session.
+        if (cmd == "LOGOUT" && local_sessions.count(user)) continue;
+        apply_op(op);
     }
+    cout << "[sync] tracker " << peer_no << " disconnected" << endl;
+    close(fd);
 }

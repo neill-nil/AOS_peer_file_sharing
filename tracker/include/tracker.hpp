@@ -1,10 +1,6 @@
 #pragma once
-#include <string>
-#include <vector>
 
-using namespace std;
-
-
+// Create the listening socket (exits on failure).
 int setup_tracker(int port);
-void handle_peer_request(int client_socket);
-void tracker_loop(int server_fd, bool &running) ;
+// Accept clients and peer trackers forever; one thread per connection.
+void tracker_loop(int server_fd);

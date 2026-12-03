@@ -1,50 +1,29 @@
-// download_manager.hpp
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
-#include <map>
-#include <mutex>
 
-struct DownloadState {
-    std::string group_id;
-    std::string file_name;
-    std::string dest_path;
-    long long file_size = 0;
-    int piece_count = 0;
-    std::vector<std::string> piece_hashes; // expected hashes per piece
-    std::string file_hash;                  // expected full-file hash
-
-    // scheduling / state
-    std::vector<int> piece_owner_idx;       // used to try different peers (round-robin)
-    std::vector<bool> done;                 // per-piece done flag
-    std::vector<bool> in_progress_flags;    // per-piece currently being downloaded
-    int pieces_done = 0;                    // how many pieces completed
-    int in_progress = 0;                    // how many pieces currently being downloaded
-    bool completed = false;
-
-    // cancellation flag: set by stop_download() so workers can exit cleanly
-    bool cancelled = false;
+// Hooks into the tracker connection (implemented in main.cpp).
+struct DownloadHooks {
+    // fresh list of online peers ("ip:port") for a file, excluding ourselves
+    std::function<std::vector<std::string>(const std::string &group, const std::string &file)> refresh_peers;
+    // tell the tracker we now hold pieces of this file (we become a seeder)
+    std::function<void(const std::string &group, const std::string &file)> announce;
+    // undo announce after a failed download
+    std::function<void(const std::string &group, const std::string &file)> withdraw;
 };
 
-extern std::map<std::string, DownloadState> downloads; // key: "<group>:<file>"
-extern std::mutex downloads_mutex;
+void dm_init(const DownloadHooks &hooks);
 
-// Start a download. peers: vector of "ip:port" strings.
-void start_download(const std::string &group_id,
-                    const std::string &file_name,
-                    const std::string &dest_path,
-                    long long file_size,
-                    const std::vector<std::string> &piece_hashes,
-                    const std::string &file_hash,
-                    const std::vector<std::string> &peers,
-                    int concurrency = 4);
+// Starts the download on background threads and returns immediately with a
+// status line (starting with "ERROR" if it could not be started).
+std::string start_download(const std::string &group, const std::string &file, const std::string &dest,
+                           long long size, const std::vector<std::string> &piece_hashes,
+                           const std::string &file_hash, const std::vector<std::string> &peers);
 
-// show status lines like: [C] [group id] filename
+bool download_running(const std::string &group, const std::string &file);
+
+// [D] [group] file  progress   - downloading
+// [C] [group] file             - completed (SHA1 verified)
+// [F] [group] file  reason     - failed
 void show_downloads();
-
-// stop a running download
-void stop_download(const std::string &group_id, const std::string &file_name);
-
-// start a small peer-server that serves GET_PIECE <file_name> <piece_idx>\n
-// bind_ip and client_port come from client's CLI args
-void start_peer_server(const std::string &bind_ip, int client_port);

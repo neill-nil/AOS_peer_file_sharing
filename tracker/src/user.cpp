@@ -1,209 +1,144 @@
-#include "utils.hpp"
-#include "file.hpp"
-#include "sync.hpp"
-#include <iostream>
-#include <bits/stdc++.h>
+#include "commands.hpp"
+#include "state.hpp"
 
 using namespace std;
 
-unordered_map<string, bool> logged_in;
-unordered_map<string, string> users; // username -> password
-unordered_map<string, string> groups; // group_id -> owner
-unordered_map<string, unordered_set<string>> group_members; // group_id -> members
-unordered_map<string, unordered_set<string>> join_requests; // group_id -> pending requests
-unordered_map<string, string> user_peer_addresses; // username -> ip:port
-unordered_map<string, vector<pair<string,string>>> user_seed_history;
+static const string NEED_LOGIN = "ERROR: You must be logged in";
 
+bool logged_in(const Session &s) { return !s.user.empty(); }
 
-// USERS
-string create_user(const string& username, const string& password) {
-    if (users.find(username) != users.end()) {
-        return "ERROR: User already exists\n";
-    }
-    users[username] = password;
-    logged_in[username] = false;
-    sync_write("CREATE_USER " + username + " " + password);
-    return "User created successfully\n";
+bool is_member(const string &gid, const string &user) {
+    auto it = groups.find(gid);
+    return it != groups.end() && it->second.members.count(user);
 }
 
-string login_user(string& current_user, const string& username, const string& password, const string& peer_addr) {
-    cerr << "[DEBUG] login_user called for username=" << username 
-         << " password=" << password << endl;
+// Names travel inside space-separated ops, so they must be single tokens.
+bool valid_name(const string &s) {
+    if (s.empty() || s.size() > 255) return false;
+    for (unsigned char c : s)
+        if (c <= ' ' || c == 0x7f) return false;
+    return true;
+}
 
-    if (!users.count(username)) {
-        cerr << "[DEBUG] user not found in users map" << endl;
-    } else {
-        cerr << "[DEBUG] stored password=" << users[username] << endl;
+string cmd_create_user(Session &, const Args &a) {
+    if (a.size() != 3) return "ERROR: Usage: create_user <user_id> <password>";
+    if (!valid_name(a[1]) || !valid_name(a[2])) return "ERROR: Invalid user id or password";
+    if (users.count(a[1])) return "ERROR: User already exists";
+    commit("CREATE_USER " + a[1] + " " + a[2]);
+    return "User " + a[1] + " created";
+}
+
+// login <user> <password> <peer ip:port>   (the client appends its address)
+string cmd_login(Session &s, const Args &a) {
+    if (a.size() != 4) return "ERROR: Usage: login <user_id> <password>";
+    const string &u = a[1];
+    const string &addr = a[3];
+    if (logged_in(s)) return "ERROR: Already logged in as " + s.user + " (logout first)";
+    auto it = users.find(u);
+    if (it == users.end() || it->second != a[2]) return "ERROR: Invalid credentials";
+
+    auto on = online.find(u);
+    if (on != online.end() && on->second != addr)
+        return "ERROR: User already logged in from another client";
+    // Same address -> the same client re-connecting (tracker failover); let it resume.
+
+    commit("LOGIN " + u + " " + addr);
+    local_sessions[u] = s.id;
+    s.user = u;
+    return "Login successful. Welcome " + u;
+}
+
+string cmd_logout(Session &s, const Args &) {
+    if (!logged_in(s)) return "ERROR: Not logged in";
+    string u = s.user;
+    commit("LOGOUT " + u);
+    local_sessions.erase(u);
+    s.user.clear();
+    return "Logged out " + u + " (your files are no longer shared until next login)";
+}
+
+void end_session(Session &s) {
+    if (!logged_in(s)) return;
+    auto it = local_sessions.find(s.user);
+    // Only log out if this connection still owns the session; a newer
+    // connection of the same client may already have taken over.
+    if (it != local_sessions.end() && it->second == s.id) {
+        local_sessions.erase(it);
+        commit("LOGOUT " + s.user);
     }
-    if (!users.count(username) || users[username] != password) {
-        return "ERROR: Invalid credentials\n";
-    }
-    if (logged_in[username]) {
-        return "ERROR: User already logged in somewhere else\n";
-    }
+    s.user.clear();
+}
 
-    logged_in[username] = true;
-    user_peer_addresses[username] = peer_addr;
-    current_user = username;
+string cmd_create_group(Session &s, const Args &a) {
+    if (a.size() != 2) return "ERROR: Usage: create_group <group_id>";
+    if (!logged_in(s)) return NEED_LOGIN;
+    if (!valid_name(a[1])) return "ERROR: Invalid group id";
+    if (groups.count(a[1])) return "ERROR: Group already exists";
+    commit("CREATE_GROUP " + a[1] + " " + s.user);
+    return "Group " + a[1] + " created (you are the owner)";
+}
 
-    //Restore seeding from history
-    if (user_seed_history.count(username)) {
-        for (auto &entry : user_seed_history[username]) {
-            string group_id = entry.first;
-            string file_name = entry.second;
+string cmd_join_group(Session &s, const Args &a) {
+    if (a.size() != 2) return "ERROR: Usage: join_group <group_id>";
+    if (!logged_in(s)) return NEED_LOGIN;
+    auto it = groups.find(a[1]);
+    if (it == groups.end()) return "ERROR: Group does not exist";
+    if (it->second.members.count(s.user)) return "ERROR: Already a member of " + a[1];
+    if (it->second.requests.count(s.user)) return "ERROR: Join request already pending";
+    commit("JOIN_REQ " + a[1] + " " + s.user);
+    return "Join request sent to owner of " + a[1];
+}
 
-            if (shared_files.count(group_id) && shared_files[group_id].count(file_name)) {
-                shared_files[group_id][file_name].seeders.insert(username);
-                sync_write("ANNOUNCE_SEEDER " + group_id + " " + file_name + " " + username);
-            }
+string cmd_leave_group(Session &s, const Args &a) {
+    if (a.size() != 2) return "ERROR: Usage: leave_group <group_id>";
+    if (!logged_in(s)) return NEED_LOGIN;
+    auto it = groups.find(a[1]);
+    if (it == groups.end()) return "ERROR: Group does not exist";
+    if (!it->second.members.count(s.user)) {
+        if (it->second.requests.count(s.user)) {
+            commit("LEAVE " + a[1] + " " + s.user);  // withdraws the pending request
+            return "Join request for " + a[1] + " withdrawn";
         }
+        return "ERROR: Not a member of " + a[1];
     }
+    bool was_owner = it->second.owner == s.user;
+    commit("LEAVE " + a[1] + " " + s.user);
 
-    sync_write("LOGIN " + username);
-    return "Login successful as " + username + "\n";
+    auto g = groups.find(a[1]);
+    if (g == groups.end()) return "Left " + a[1] + "; group deleted (no members left)";
+    if (was_owner) return "Left " + a[1] + "; new owner is " + g->second.owner;
+    return "Left group " + a[1];
 }
 
-
-string logout_user(string& current_user) {
-    if (current_user.empty()) {
-        return "ERROR: No user logged in\n";
-    }
-
-    logged_in[current_user] = false;
-
-    // Save seeding history before removing
-    user_seed_history[current_user].clear();
-    for (auto &grp : shared_files) {
-        for (auto &fpair : grp.second) {
-            if (fpair.second.seeders.count(current_user)) {
-                user_seed_history[current_user].push_back({grp.first, fpair.first});
-                fpair.second.seeders.erase(current_user);
-            }
-        }
-    }
-
-    sync_write("LOGOUT " + current_user);
-
-    string old_user = current_user;
-    current_user.clear();
-
-    return "Logout successful (" + old_user + ")\n";
+string cmd_list_groups(Session &s, const Args &) {
+    if (!logged_in(s)) return NEED_LOGIN;
+    if (groups.empty()) return "No groups";
+    string r = "Groups:";
+    for (auto &g : groups)
+        r += "\n  " + g.first + " (owner: " + g.second.owner + ", members: " +
+             to_string(g.second.members.size()) + ")";
+    return r;
 }
 
-
-// GROUPS
-string create_group(const string& group_id, string& current_user) {
-    if (current_user.empty() || !logged_in[current_user]) {
-        return "ERROR: Must be logged in to create group\n";
-    }
-    if (groups.find(group_id) != groups.end()) {
-        return "ERROR: Group already exists\n";
-    }
-    groups[group_id] = current_user;
-    group_members[group_id].clear();
-    group_members[group_id].insert(current_user);
-    sync_write("CREATE_GROUP " + group_id + " " + current_user);
-    return "Group created successfully\n";
+string cmd_list_requests(Session &s, const Args &a) {
+    if (a.size() != 2) return "ERROR: Usage: list_requests <group_id>";
+    if (!logged_in(s)) return NEED_LOGIN;
+    auto it = groups.find(a[1]);
+    if (it == groups.end()) return "ERROR: Group does not exist";
+    if (it->second.owner != s.user) return "ERROR: Only the group owner can view requests";
+    if (it->second.requests.empty()) return "No pending requests for " + a[1];
+    string r = "Pending requests for " + a[1] + ":";
+    for (auto &u : it->second.requests) r += "\n  " + u;
+    return r;
 }
 
-string join_group(const string& group_id, string& current_user) {
-    if (current_user.empty() || !logged_in[current_user]) {
-        return "ERROR: Must be logged in to join a group\n";
-    }
-    if (groups.find(group_id) == groups.end()) {
-        return "ERROR: Group does not exist\n";
-    }
-    if (groups[group_id] == current_user) {
-        return "ERROR: You are the owner of this group\n";
-    }
-    if (group_members[group_id].count(current_user)) {
-        return "ERROR: Already a member of this group\n";
-    }
-    if (join_requests[group_id].count(current_user)) {
-        return "ERROR: Join request already sent\n";
-    }
-
-    join_requests[group_id].insert(current_user);
-    sync_write("JOIN_GROUP " + group_id + " " + current_user);
-    return "Join request sent\n";
-}
-
-string leave_group(const string& group_id, string& current_user) {
-    if (current_user.empty() || !logged_in[current_user]) {
-        return "ERROR: Must be logged in to leave a group\n";
-    }
-
-    if (groups.find(group_id) == groups.end()) {
-        return "ERROR: Group does not exist\n";
-    }
-
-    // If owner leaves
-    if (groups[group_id] == current_user) {
-        // remove owner from members first
-        group_members[group_id].erase(current_user);
-
-        if (group_members[group_id].empty()) {
-            // no members left, delete group
-            groups.erase(group_id);
-            group_members.erase(group_id);
-            join_requests.erase(group_id);
-            sync_write("DELETE_GROUP " + group_id);
-            return "Group deleted as owner left\n";
-        } else {
-            // reassign owner to first available member
-            string new_owner = *group_members[group_id].begin();
-            groups[group_id] = new_owner;
-            // ensure new owner remains in members set (it is)
-            sync_write("CHANGE_OWNER " + group_id + " " + new_owner);
-            return "Owner left, new owner is " + new_owner + "\n";
-        }
-    }
-
-    // Normal member leaving
-    if (group_members[group_id].erase(current_user)) {
-        sync_write("LEAVE_GROUP " + group_id + " " + current_user);
-        return "Left group successfully\n";
-    }
-    return "ERROR: Not a member of group\n";
-}
-
-string list_groups() {
-    string result = "Groups:\n";
-    for (auto& g : groups) {
-        result += " - " + g.first + " (owner: " + g.second + ")\n";
-    }
-    return result;
-}
-
-string list_requests(const string& group_id, string& current_user) {
-    if (groups.find(group_id) == groups.end()) {
-        return "ERROR: Group does not exist\n";
-    }
-    if (groups[group_id] != current_user) {
-        return "ERROR: Only group owner can view requests\n";
-    }
-    string result = "Requests for " + group_id + ":\n";
-    for (auto& u : join_requests[group_id]) {
-        result += " - " + u + "\n";
-    }
-    return result;
-}
-
-string accept_request(const string& group_id, const string& user, string& current_user) {
-    if (current_user.empty() || !logged_in[current_user]) {
-        return "ERROR: Must be logged in to accept requests\n";
-    }
-
-    if (groups.find(group_id) == groups.end()) {
-        return "ERROR: Group does not exist\n";
-    }
-    if (groups[group_id] != current_user) {
-        return "ERROR: Only owner can accept requests\n";
-    }
-    if (join_requests[group_id].erase(user)) {
-        group_members[group_id].insert(user);
-        sync_write("ACCEPT_REQUEST " + group_id + " " + user);
-        return "Request accepted for user " + user + "\n";
-    }
-    return "ERROR: No such request\n";
+string cmd_accept_request(Session &s, const Args &a) {
+    if (a.size() != 3) return "ERROR: Usage: accept_request <group_id> <user_id>";
+    if (!logged_in(s)) return NEED_LOGIN;
+    auto it = groups.find(a[1]);
+    if (it == groups.end()) return "ERROR: Group does not exist";
+    if (it->second.owner != s.user) return "ERROR: Only the group owner can accept requests";
+    if (!it->second.requests.count(a[2])) return "ERROR: No pending request from " + a[2];
+    commit("ACCEPT " + a[1] + " " + a[2]);
+    return a[2] + " added to " + a[1];
 }

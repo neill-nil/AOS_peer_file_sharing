@@ -1,12 +1,20 @@
-CXX = g++
-CXXFLAGS = -Wall -std=c++17 -I./include
+CXX      = g++
+CXXFLAGS = -Wall -Wextra -O2 -std=c++17 -pthread -Iinclude
+LDFLAGS  = -pthread
+
 SRC = $(wildcard src/*.cpp)
-OUT = tracker_app
+OBJ = $(SRC:.cpp=.o)
+TARGET = tracker
 
-all: $(OUT)
+all: $(TARGET)
 
-$(OUT): $(SRC)
-	$(CXX) $(CXXFLAGS) $(SRC) -o $(OUT)
+$(TARGET): $(OBJ)
+	$(CXX) $(CXXFLAGS) -o $@ $^ $(LDFLAGS)
+
+src/%.o: src/%.cpp $(wildcard include/*.hpp)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 clean:
-	rm -f $(OUT)
+	rm -f $(OBJ) $(TARGET)
+
+.PHONY: all clean

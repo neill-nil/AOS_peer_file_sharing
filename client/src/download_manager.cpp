@@ -1,358 +1,328 @@
+/*
+ * Multi-peer, multi-file download engine.
+ *
+ * Each download gets up to MAX_WORKERS threads. A worker repeatedly:
+ *   1. picks a RANDOM piece that is neither done nor being fetched,
+ *   2. asks peers for it, starting at peer (piece_index % n_peers) so that
+ *      consecutive pieces are spread over all peers (load balancing),
+ *   3. verifies the piece's SHA1 immediately; a corrupt piece earns the peer a
+ *      strike and the piece is fetched again from the NEXT peer,
+ *   4. writes it at offset piece_index * 512KB with pwrite() (threads write
+ *      disjoint ranges of one fd, so no lock is needed for file I/O).
+ *
+ * Random selection (instead of sequential) means several clients downloading
+ * the same file hold different pieces early on, which makes partial seeders
+ * useful to each other. Peers that fail repeatedly are skipped; when a piece
+ * cannot be obtained from anyone the peer list is refreshed from the tracker,
+ * and after MAX_ROUNDS failed rounds the download is marked failed. When every
+ * piece is in, the SHA1 of the whole file is checked before reporting [C].
+ */
 #include "download_manager.hpp"
-#include "hash_utils.hpp"   // provides sha1_hex(const char*, size_t) and helpers
+#include "hash_utils.hpp"
+#include "net.hpp"
+#include "peer.hpp"
 
-#include <iostream>
-#include <thread>
-#include <chrono>
-#include <atomic>
 #include <algorithm>
-#include <unistd.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
+#include <cerrno>
+#include <cstdio>
+#include <chrono>
 #include <cstring>
-#include <sstream>
-#include <vector>
+#include <fcntl.h>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <unistd.h>
 
 using namespace std;
 
-map<string, DownloadState> downloads;
-mutex downloads_mutex;
+namespace {
 
-static const size_t PIECE_SIZE = 512 * 1024; // 512KB
-static const int MAX_RETRIES_PER_PIECE = 4;
+const int MAX_WORKERS = 4;
+const int MAX_ROUNDS = 8;    // failed attempts (over all peers) per piece before giving up
+const int MAX_STRIKES = 3;   // peer failures before a peer is avoided
+const int STALL_SECONDS = 15;  // no verified piece from anyone for this long -> fail
 
-extern void notify_download_complete(const std::string &group, const std::string &file);
+enum class State { Downloading, Completed, Failed };
+enum class Fetch { Ok, NoPiece, PeerError };
 
-static string make_key(const string& group, const string& file) {
-    return group + ":" + file;
+struct Download {
+    string group, file, dest, file_hash;
+    long long size = 0;
+    int pieces = 0;
+    vector<string> hashes;
+    int fd = -1;
+
+    // everything below is guarded by dl_mtx
+    vector<string> peers;
+    map<string, int> strikes;
+    vector<char> pstate;   // 0 = pending, 1 = in flight, 2 = done
+    vector<int> rounds;
+    int done = 0;
+    int workers = 0;
+    bool announced = false;
+    bool refreshing = false;
+    State state = State::Downloading;
+    string error;
+    chrono::steady_clock::time_point started;
+    chrono::steady_clock::time_point last_progress;
+    double seconds = 0;
+};
+
+mutex dl_mtx;
+map<string, shared_ptr<Download>> downloads;  // key: group/file
+DownloadHooks hooks;
+
+long long piece_len(const Download &d, int idx) {
+    return min(PIECE_SIZE, d.size - (long long)idx * PIECE_SIZE);
 }
 
-// safer write at offset for concurrent threads
-static bool write_piece_to_file(const string& path, int piece_idx, const vector<char>& data) {
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT, 0666);
-    if (fd < 0) return false;
-    off_t offset = (off_t)piece_idx * (off_t)PIECE_SIZE;
-    ssize_t w = pwrite(fd, data.data(), data.size(), offset);
+Fetch fetch_piece(const string &peer, const Download &d, int idx, string &reply) {
+    string ip;
+    int port;
+    if (!parse_hostport(peer, ip, port)) return Fetch::PeerError;
+    int fd = connect_to(ip, port, 2000);
+    if (fd < 0) return Fetch::PeerError;
+    set_timeouts(fd, 8);  // a hung peer costs at most 8s, then we move on
+    bool ok = send_msg(fd, "GET_PIECE " + d.group + " " + d.file + " " + to_string(idx)) &&
+              recv_msg(fd, reply);
     close(fd);
-    return (w == (ssize_t)data.size());
+    if (!ok || reply.empty()) return Fetch::PeerError;
+    if (reply[0] == 'E') return Fetch::NoPiece;
+    if (reply[0] != 'O' || (long long)reply.size() != 1 + piece_len(d, idx)) return Fetch::PeerError;
+    return Fetch::Ok;
 }
 
-static bool parse_hostport(const string& hp, string& host, int& port) {
-    size_t c = hp.find(':');
-    if (c == string::npos) return false;
-    host = hp.substr(0, c);
-    try {
-        port = stoi(hp.substr(c + 1));
-    } catch (...) {
-        return false;
+bool pwrite_full(int fd, const char *buf, size_t len, off_t off) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pwrite(fd, buf + done, len - done, off + (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        done += (size_t)n;
     }
     return true;
 }
 
-// Fetch a piece from peer. Protocol: send "GET_PIECE <file_name> <piece_index>\n"
-static bool fetch_piece_from_peer(const string& peer_hp,
-                                  const string& file_name,
-                                  int piece_index,
-                                  vector<char>& out_buf) {
-    string host; int port;
-    if (!parse_hostport(peer_hp, host, port)) return false;
+void finish(const shared_ptr<Download> &d) {
+    close(d->fd);
+    d->fd = -1;
 
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return false;
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) { close(sock); return false; }
-
-    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) { 
-        close(sock); 
-        cerr << "⚠️ Failed to connect to peer " << peer_hp << endl;
-        return false; 
+    bool all = false, announced = false;
+    {
+        lock_guard<mutex> lk(dl_mtx);
+        all = d->state == State::Downloading && d->done == d->pieces;
+        announced = d->announced;
+    }
+    string got;
+    State final_state = State::Failed;
+    string err;
+    if (all) {
+        if (sha1_file(d->dest, got) && got == d->file_hash) final_state = State::Completed;
+        else err = "whole-file SHA1 mismatch";
+    }
+    {
+        lock_guard<mutex> lk(dl_mtx);
+        if (!err.empty()) d->error = err;
+        d->state = final_state;
+        d->seconds = chrono::duration<double>(chrono::steady_clock::now() - d->started).count();
+        if (final_state == State::Completed) d->announced = true;
     }
 
-    string req = "GET_PIECE " + file_name + " " + to_string(piece_index) + "\n";
-    if (send(sock, req.c_str(), req.size(), 0) != (ssize_t)req.size()) { 
-        cerr << "⚠️ Failed to send request to " << peer_hp << endl;
-        close(sock); 
-        return false; 
+    if (final_state == State::Completed) {
+        char secs[32];  // format locally: changing cout's flags would race with other threads
+        snprintf(secs, sizeof(secs), "%.2f", d->seconds);
+        cout << "\n[download] [C] [" << d->group << "] " << d->file << " -> " << d->dest << " ("
+             << d->size << " bytes, " << secs << "s, SHA1 verified)" << endl;
+        if (!announced && hooks.announce) hooks.announce(d->group, d->file);
+    } else {
+        cout << "\n[download] [F] [" << d->group << "] " << d->file << ": " << d->error << endl;
+        share_remove(d->group, d->file);
+        if (announced && hooks.withdraw) hooks.withdraw(d->group, d->file);
     }
-
-    out_buf.clear();
-    out_buf.reserve(PIECE_SIZE);
-    ssize_t n;
-    char buf[8192];
-    size_t total = 0;
-    while ((n = read(sock, buf, sizeof(buf))) > 0) {
-        out_buf.insert(out_buf.end(), buf, buf + n);
-        total += n;
-        if (total >= PIECE_SIZE) break;
-    }
-    close(sock);
-
-    if (out_buf.empty()) {
-        cerr << "⚠️ Peer " << peer_hp << " sent no data for piece " << piece_index << endl;
-        return false;
-    }
-    return true;
+    cout << "> " << flush;
 }
 
-static bool allocate_file_space(const string& path, long long size) {
-    int fd = open(path.c_str(), O_RDWR | O_CREAT, 0666);
-    if (fd < 0) return false;
-#if defined(_POSIX_VERSION)
-    int res = posix_fallocate(fd, 0, (off_t)size);
-    if (res != 0) {
-        if (size > 0) {
-            if (lseek(fd, size - 1, SEEK_SET) < 0) { close(fd); return false; }
-            char zero = 0;
-            if (write(fd, &zero, 1) != 1) { close(fd); return false; }
-        }
-    }
-#else
-    if (size > 0) {
-        if (lseek(fd, size - 1, SEEK_SET) < 0) { close(fd); return false; }
-        char zero = 0;
-        if (write(fd, &zero, 1) != 1) { close(fd); return false; }
-    }
-#endif
-    close(fd);
-    return true;
-}
+void worker(shared_ptr<Download> d) {
+    thread_local mt19937 rng(random_device{}());
 
-// worker that repeatedly grabs a pending piece and attempts download from peers
-static void piece_worker(const string& key, const vector<string>& peers, int concurrency_limit) {
     while (true) {
-        int piece_idx = -1;
-        string file_name, dest_path;
-
-        {   // lock only once here
-            lock_guard<mutex> lg(downloads_mutex);
-            auto it = downloads.find(key);
-            if (it == downloads.end()) return;
-            DownloadState &st = it->second;
-            if (st.completed || st.cancelled) return;
-
-            for (int i = 0; i < st.piece_count; ++i) {
-                if (!st.done[i] && !st.in_progress_flags[i] && st.in_progress < concurrency_limit) {
-                    st.in_progress_flags[i] = true;
-                    st.in_progress++;
-                    piece_idx = i;
-                    file_name = st.file_name;
-                    dest_path = st.dest_path;
-                    break;
-                }
-            }
-
-            if (piece_idx == -1) {
-                bool all_done = all_of(st.done.begin(), st.done.end(), [](bool d){ return d; });
-                if (all_done) {
-                    st.completed = true;
-
-                    // Notify client that this file is now fully downloaded
-                    extern void notify_download_complete(const string &group, const string &file);
-                    notify_download_complete(st.group_id, st.file_name);
-
-                    return;
-                }
+        int idx = -1;
+        vector<string> peers;
+        map<string, int> strikes;
+        {
+            unique_lock<mutex> lk(dl_mtx);
+            if (d->state != State::Downloading || d->done == d->pieces) break;
+            vector<int> pending;
+            for (int i = 0; i < d->pieces; ++i)
+                if (d->pstate[i] == 0) pending.push_back(i);
+            if (!pending.empty()) {
+                idx = pending[rng() % pending.size()];
+                d->pstate[idx] = 1;
+                peers = d->peers;
+                strikes = d->strikes;
             }
         }
-
-        if (piece_idx == -1) {
-            this_thread::sleep_for(chrono::milliseconds(100));
+        if (idx < 0) {  // remaining pieces are in flight on other workers
+            this_thread::sleep_for(chrono::milliseconds(50));
             continue;
         }
 
-        bool success = false;
-        int peer_count = (int)peers.size();
-        for (int attempt = 0; attempt < MAX_RETRIES_PER_PIECE && !success; ++attempt) {
-            int peer_idx = peer_count ? (attempt % peer_count) : -1;
-            string peer = (peer_idx >= 0) ? peers[peer_idx] : string();
-            vector<char> piece_data;
-            if (!peer.empty() && fetch_piece_from_peer(peer, file_name, piece_idx, piece_data)) {
-                string got_hash = sha1_hex(piece_data.data(), piece_data.size());
-                string expected;
-                {
-                    lock_guard<mutex> lg(downloads_mutex);
-                    expected = downloads[key].piece_hashes[piece_idx];
+        // Rotate start position by piece index, then try good peers before
+        // peers that have failed us repeatedly.
+        size_t n = peers.size();
+        vector<string> order;
+        for (size_t k = 0; k < n; ++k) order.push_back(peers[(idx + k) % n]);
+        stable_partition(order.begin(), order.end(),
+                         [&](const string &p) { return strikes[p] < MAX_STRIKES; });
+
+        bool ok = false;
+        vector<string> bad;
+        for (const string &p : order) {
+            string reply;
+            Fetch r = fetch_piece(p, *d, idx, reply);
+            if (r == Fetch::Ok) {
+                if (sha1_hex(reply.data() + 1, reply.size() - 1) != d->hashes[idx]) {
+                    cerr << "\n[download] piece " << idx << " of " << d->file << " from " << p
+                         << " failed SHA1 check, retrying from another peer" << endl;
+                    bad.push_back(p);
+                    continue;
                 }
-                if (got_hash == expected && write_piece_to_file(dest_path, piece_idx, piece_data)) {
-                    lock_guard<mutex> lg(downloads_mutex);
-                    if (downloads.find(key) != downloads.end()) {
-                        downloads[key].done[piece_idx] = true;
-                        downloads[key].pieces_done++;
-                        downloads[key].piece_owner_idx[piece_idx] =
-                            (downloads[key].piece_owner_idx[piece_idx] + 1) % max(1, peer_count);
-                    }
-                    success = true;
+                if (!pwrite_full(d->fd, reply.data() + 1, reply.size() - 1, (off_t)idx * PIECE_SIZE)) {
+                    lock_guard<mutex> lk(dl_mtx);
+                    d->state = State::Failed;
+                    d->error = "write to destination failed";
+                    break;
+                }
+                ok = true;
+                break;
+            }
+            if (r == Fetch::PeerError) bad.push_back(p);
+            // NoPiece: a partial seeder that does not have this piece yet; no strike
+        }
+
+        bool announce_now = false, refresh_now = false;
+        {
+            lock_guard<mutex> lk(dl_mtx);
+            for (auto &p : bad) d->strikes[p]++;
+            if (ok) {
+                d->pstate[idx] = 2;
+                d->done++;
+                d->last_progress = chrono::steady_clock::now();
+                if (!d->announced) announce_now = d->announced = true;
+            } else {
+                d->pstate[idx] = 0;
+                bool stalled = chrono::steady_clock::now() - d->last_progress > chrono::seconds(STALL_SECONDS);
+                if ((++d->rounds[idx] >= MAX_ROUNDS || stalled) && d->state == State::Downloading) {
+                    d->state = State::Failed;
+                    d->error = stalled ? "no peer delivered a valid piece for " + to_string(STALL_SECONDS) + "s"
+                                       : "piece " + to_string(idx) + " unavailable from all peers";
+                } else if (!d->refreshing) {
+                    refresh_now = d->refreshing = true;
                 }
             }
         }
 
-        {   // mark not in-progress
-            lock_guard<mutex> lg(downloads_mutex);
-            if (downloads.find(key) != downloads.end()) {
-                downloads[key].in_progress_flags[piece_idx] = false;
-                downloads[key].in_progress = max(0, downloads[key].in_progress - 1);
+        if (ok) {
+            share_mark_piece(d->group, d->file, idx);  // serve it to others right away
+            if (announce_now && hooks.announce) hooks.announce(d->group, d->file);
+            continue;
+        }
+        this_thread::sleep_for(chrono::seconds(1));
+        if (refresh_now) {
+            vector<string> fresh = hooks.refresh_peers ? hooks.refresh_peers(d->group, d->file)
+                                                       : vector<string>();
+            lock_guard<mutex> lk(dl_mtx);
+            if (!fresh.empty()) {
+                d->peers = fresh;
+                d->strikes.clear();  // give everyone a fresh chance
             }
+            d->refreshing = false;
         }
     }
+
+    bool last;
+    {
+        lock_guard<mutex> lk(dl_mtx);
+        last = --d->workers == 0;
+    }
+    if (last) finish(d);
 }
 
-void start_download(const string &group_id,
-                    const string &file_name,
-                    const string &dest_path,
-                    long long file_size,
-                    const vector<string> &piece_hashes,
-                    const string &file_hash,
-                    const vector<string> &peers,
-                    int concurrency) 
-{
-    if (peers.empty()) {
-        cout << "ERROR: No peers available for this file\n";
-        return;
+}  // namespace
+
+void dm_init(const DownloadHooks &h) { hooks = h; }
+
+bool download_running(const string &group, const string &file) {
+    lock_guard<mutex> lk(dl_mtx);
+    auto it = downloads.find(group + "/" + file);
+    return it != downloads.end() && it->second->state == State::Downloading;
+}
+
+string start_download(const string &group, const string &file, const string &dest, long long size,
+                      const vector<string> &piece_hashes, const string &file_hash,
+                      const vector<string> &peers) {
+    long long expected = (size + PIECE_SIZE - 1) / PIECE_SIZE;
+    if (size < 0 || (long long)piece_hashes.size() != expected) return "ERROR: Inconsistent file metadata";
+    if (download_running(group, file)) return "ERROR: " + file + " is already being downloaded";
+    if (size > 0 && peers.empty()) return "ERROR: No online peer is sharing " + file;
+
+    int fd = open(dest.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return "ERROR: Cannot create " + dest + ": " + strerror(errno);
+    if (ftruncate(fd, (off_t)size) < 0) {  // reserve the final size (sparse)
+        string e = strerror(errno);
+        close(fd);
+        return "ERROR: Cannot size " + dest + ": " + e;
     }
 
-    string key = make_key(group_id, file_name);
+    auto d = make_shared<Download>();
+    d->group = group;
+    d->file = file;
+    d->dest = dest;
+    d->size = size;
+    d->file_hash = file_hash;
+    d->hashes = piece_hashes;
+    d->pieces = (int)piece_hashes.size();
+    d->fd = fd;
+    d->peers = peers;
+    d->pstate.assign((size_t)d->pieces, 0);
+    d->rounds.assign((size_t)d->pieces, 0);
+    d->started = d->last_progress = chrono::steady_clock::now();
+    int nworkers = max(1, min(MAX_WORKERS, d->pieces));  // >= 1 so empty files finish too
+    d->workers = nworkers;
+
     {
-        lock_guard<mutex> lg(downloads_mutex);
-        if (downloads.count(key)) {
-            cout << "⚠️ Download already in progress for " << file_name << "\n";
-            return;
-        }
-        DownloadState st;
-        st.group_id = group_id;
-        st.file_name = file_name;
-        st.dest_path = dest_path;
-        st.file_size = file_size;
-        st.piece_count = (int)piece_hashes.size();
-        st.piece_hashes = piece_hashes;
-        st.file_hash = file_hash;
-        st.done.assign(st.piece_count, false);
-        st.in_progress_flags.assign(st.piece_count, false);
-        st.piece_owner_idx.assign(st.piece_count, 0);
-        st.pieces_done = 0;
-        st.in_progress = 0;
-        st.completed = false;
-        st.cancelled = false;
-        downloads[key] = move(st);
+        lock_guard<mutex> lk(dl_mtx);
+        downloads[group + "/" + file] = d;
     }
+    share_add(group, file, dest, size, false);
+    for (int i = 0; i < nworkers; ++i) thread(worker, d).detach();
 
-    if (!allocate_file_space(dest_path, file_size)) {
-        cout << "ERROR: cannot create destination file\n";
-        lock_guard<mutex> lg(downloads_mutex);
-        downloads.erase(key);
-        return;
-    }
-
-    for (int i = 0; i < concurrency; ++i) {
-        thread(piece_worker, key, peers, concurrency).detach();
-    }
-    cout << "Started download: " << file_name << " (" << piece_hashes.size() << " pieces) with concurrency " << concurrency << "\n";
+    return "Downloading " + file + " (" + to_string(size) + " bytes, " + to_string(d->pieces) +
+           " pieces) from " + to_string(peers.size()) + " peer(s) into " + dest;
 }
 
 void show_downloads() {
-    lock_guard<mutex> lg(downloads_mutex);
+    lock_guard<mutex> lk(dl_mtx);
     if (downloads.empty()) {
-        cout << "No downloads in progress.\n";
+        cout << "No downloads" << endl;
         return;
     }
-    for (auto &p : downloads) {
-        auto &d = p.second;
-        double pct = d.piece_count ? (100.0 * d.pieces_done / d.piece_count) : 0.0;
-        cout << (d.completed ? "[C] " : d.cancelled ? "[X] " : "[ ] ")
-             << "[" << d.group_id << "] " << d.file_name
-             << " : " << d.pieces_done << "/" << d.piece_count
-             << " (" << (int)pct << "%)\n";
-    }
-}
-
-void stop_download(const string &group_id, const string &file_name) {
-    string key = make_key(group_id, file_name);
-    lock_guard<mutex> lg(downloads_mutex);
-    auto it = downloads.find(key);
-    if (it == downloads.end()) {
-        cout << "No such download\n";
-        return;
-    }
-    it->second.cancelled = true;
-    cout << "Stopped download " << file_name << "\n";
-}
-
-// Peer server: serve GET_PIECE <file_name> <piece_index>\n
-static void handle_peer_connection(int client_fd) {
-    string request;
-    char buf[1024];
-    ssize_t n;
-    while ((n = read(client_fd, buf, sizeof(buf))) > 0) {
-        request.append(buf, n);
-        if (request.find('\n') != string::npos) break;
-    }
-    if (request.empty()) { close(client_fd); return; }
-    size_t pos = request.find('\n');
-    if (pos != string::npos) request = request.substr(0, pos);
-
-    auto trim = [](string s) {
-        size_t start = s.find_first_not_of(" \r\n\t");
-        size_t end   = s.find_last_not_of(" \r\n\t");
-        return (start == string::npos) ? string() : s.substr(start, end - start + 1);
-    };
-    request = trim(request);
-
-    istringstream iss(request);
-    string cmd, file_name;
-    int piece_idx = -1;
-    iss >> cmd >> file_name >> piece_idx;
-
-    if (cmd != "GET_PIECE" || file_name.empty() || piece_idx < 0) {
-        close(client_fd);
-        return;
-    }
-
-    string path = "./shared/" + file_name;
-    FILE *fp = fopen(path.c_str(), "rb");
-    if (!fp) { close(client_fd); return; }
-
-    vector<char> buffer(PIECE_SIZE);
-    if (fseeko(fp, (off_t)piece_idx * PIECE_SIZE, SEEK_SET) != 0) {
-        fclose(fp); close(client_fd); return;
-    }
-
-    size_t bytes = fread(buffer.data(), 1, PIECE_SIZE, fp);
-    fclose(fp);
-
-    if (bytes > 0) {
-        send(client_fd, buffer.data(), bytes, 0);
-    }
-    close(client_fd);
-}
-
-void start_peer_server(const string &bind_ip, int client_port) {
-    thread([bind_ip, client_port] {
-        int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (server_fd < 0) return;
-        int opt = 1;
-        setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-        struct sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(client_port);
-        inet_pton(AF_INET, bind_ip.c_str(), &addr.sin_addr);
-
-        if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { close(server_fd); return; }
-        if (listen(server_fd, 10) < 0) { close(server_fd); return; }
-
-        while (true) {
-            struct sockaddr_in cli{};
-            socklen_t clilen = sizeof(cli);
-            int cfd = accept(server_fd, (struct sockaddr*)&cli, &clilen);
-            if (cfd < 0) continue;
-            thread(handle_peer_connection, cfd).detach();
+    for (auto &kv : downloads) {
+        const Download &d = *kv.second;
+        switch (d.state) {
+        case State::Downloading:
+            cout << "[D] [" << d.group << "] " << d.file << "  " << d.done << "/" << d.pieces
+                 << " pieces (" << (d.pieces ? 100 * d.done / d.pieces : 0) << "%)" << endl;
+            break;
+        case State::Completed:
+            cout << "[C] [" << d.group << "] " << d.file << endl;
+            break;
+        case State::Failed:
+            cout << "[F] [" << d.group << "] " << d.file << "  (" << d.error << ")" << endl;
+            break;
         }
-        close(server_fd);
-    }).detach();
+    }
 }

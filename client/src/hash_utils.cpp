@@ -1,75 +1,83 @@
 #include "hash_utils.hpp"
-#include <openssl/sha.h>
-#include <fstream>
-#include <iostream>
-#include <sstream>
-#include <vector>
+
+#include <cerrno>
+#include <fcntl.h>
+#include <openssl/evp.h>
+#include <unistd.h>
 
 using namespace std;
 
-string sha1_hex(const char* data, size_t len) {
-    unsigned char hash[SHA_DIGEST_LENGTH];
-    SHA1(reinterpret_cast<const unsigned char*>(data), len, hash);
-    char buf[41];
-    for (int i = 0; i < 20; i++)
-        sprintf(buf + (i * 2), "%02x", hash[i]);
-    buf[40] = '\0';
-    return string(buf);
+static string to_hex(const unsigned char *d, unsigned n) {
+    static const char *HEX = "0123456789abcdef";
+    string s(n * 2, '0');
+    for (unsigned i = 0; i < n; ++i) {
+        s[2 * i] = HEX[d[i] >> 4];
+        s[2 * i + 1] = HEX[d[i] & 0xf];
+    }
+    return s;
 }
 
-string preprocess_upload_file(const string& input) {
-    istringstream iss(input);
-    string cmd, group_id, file_path;
-    iss >> cmd >> group_id >> file_path;
+string sha1_hex(const char *data, size_t len) {
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    EVP_Digest(data, len, md, &n, EVP_sha1(), nullptr);
+    return to_hex(md, n);
+}
 
-    ifstream in(file_path, ios::binary);
-    if (!in) {
-        cerr << "ERROR: Cannot open file " << file_path << "\n";
-        return "";
-    }
-
-    const size_t PIECE_SIZE = 512 * 1024;
-    vector<string> piece_hashes;
-    vector<char> buffer(PIECE_SIZE);
-    long long total_size = 0;
-
-    while (in) {
-        in.read(buffer.data(), PIECE_SIZE);
-        streamsize n = in.gcount();
-        if (n > 0) {
-            piece_hashes.push_back(sha1_hex(buffer.data(), n));
-            total_size += n;
+// Fill buf with up to len bytes (read() may return less than asked).
+static ssize_t read_full(int fd, char *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
         }
+        if (n == 0) break;
+        got += (size_t)n;
     }
-    in.close();
+    return (ssize_t)got;
+}
 
-    // compute full file hash
-    ifstream in2(file_path, ios::binary);
-    SHA_CTX ctx;
-    SHA1_Init(&ctx);
-    vector<char> buf2(PIECE_SIZE);
-    while (in2) {
-        in2.read(buf2.data(), PIECE_SIZE);
-        streamsize n = in2.gcount();
-        if (n > 0) SHA1_Update(&ctx, buf2.data(), n);
+static bool hash_impl(const string &path, long long *size, vector<string> *pieces, string &file_hash) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha1(), nullptr) != 1) {
+        if (ctx) EVP_MD_CTX_free(ctx);
+        close(fd);
+        return false;
     }
-    unsigned char final_hash[SHA_DIGEST_LENGTH];
-    SHA1_Final(final_hash, &ctx);
-    char fullbuf[41];
-    for (int i = 0; i < 20; i++) sprintf(fullbuf + i*2, "%02x", final_hash[i]);
-    fullbuf[40] = '\0';
-    string full_hash(fullbuf);
-    in2.close();
 
-    // build expanded command
-    ostringstream oss;
-    oss << "upload_file " << group_id << " " << file_path << " " << total_size;
-    for (auto &h : piece_hashes) oss << " " << h;
-    oss << " " << full_hash;
-    system("mkdir -p ./shared");
-    string dest = "./shared/" + file_path.substr(file_path.find_last_of("/\\") + 1);
-    ifstream src(file_path, ios::binary);
-    ofstream dst(dest, ios::binary);
-    dst << src.rdbuf();
-    return oss.str();
+    vector<char> buf((size_t)PIECE_SIZE);
+    long long total = 0;
+    bool ok = true;
+    while (true) {
+        ssize_t n = read_full(fd, buf.data(), buf.size());
+        if (n < 0) { ok = false; break; }
+        if (n == 0) break;
+        EVP_DigestUpdate(ctx, buf.data(), (size_t)n);
+        if (pieces) pieces->push_back(sha1_hex(buf.data(), (size_t)n));
+        total += n;
+        if ((size_t)n < buf.size()) break;  // last (short) piece
+    }
+
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    EVP_DigestFinal_ex(ctx, md, &len);
+    EVP_MD_CTX_free(ctx);
+    close(fd);
+    if (!ok) return false;
+    file_hash = to_hex(md, len);
+    if (size) *size = total;
+    return true;
+}
+
+bool hash_file(const string &path, long long &size, vector<string> &piece_hashes, string &file_hash) {
+    piece_hashes.clear();
+    return hash_impl(path, &size, &piece_hashes, file_hash);
+}
+
+bool sha1_file(const string &path, string &file_hash) {
+    return hash_impl(path, nullptr, nullptr, file_hash);
 }
