@@ -1,10 +1,19 @@
-.vscode/
+# build output
+*.o
+tracker/tracker
+client/client
 tracker/tracker_app
 client/client_app
-client/downloaded.txt
-client/src/download_manager.o
-client/src/hash_utils.o
-client/src/main.o
-/client/shared
-client/file2.txt
+
+# runtime / local data
 tracker/sync.log
+client/shared/
+client/*.mp4
+client/*.jpg
+client/downloaded.txt
+client/file2.txt
+tests/__pycache__/
+
+# editor / course material
+.vscode/
+AOS-Assignment-3.pdf
